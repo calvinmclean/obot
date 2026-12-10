@@ -481,6 +481,46 @@ describe('VMcpCard.svelte', () => {
 			.not.toBeInTheDocument();
 	});
 
+	it('explains that a catalog-synced vMCP cannot be updated from the UI', async () => {
+		const triggered = vi.fn();
+		const vmcp = {
+			...createNeedsUpdateVmcp(),
+			sourceURL: 'https://github.com/example/catalog',
+			status: {
+				components: [
+					{ name: 'GitHub', needsUpdate: true, updateError: 'required configuration "TOKEN"' }
+				]
+			}
+		};
+		worker.use(
+			http.post('/api/vmcps/vmcp-1/trigger-update', () => {
+				triggered();
+				return HttpResponse.json({});
+			}),
+			http.get('/api/vmcps/vmcp-1', () => HttpResponse.json(vmcp))
+		);
+		await renderCard({
+			groups: [Group.ADMIN],
+			userID: undefined,
+			vmcp,
+			provideDiff: true,
+			provideUpdateConfirm: true
+		});
+
+		await page.getByRole('button', { name: 'Update Available' }).click();
+
+		await expect.element(page.getByText('Managed by Catalog Sync')).toBeVisible();
+		await expect.element(page.getByText(/permanent and cannot be undone/)).not.toBeInTheDocument();
+		await expect.element(page.getByText(/managed by its catalog source/)).toBeVisible();
+		await expect.element(page.getByText('GitHub: required configuration "TOKEN"')).toBeVisible();
+		await expect
+			.element(page.getByRole('button', { name: "Yes, I'm sure", exact: true }))
+			.not.toBeInTheDocument();
+		await page.getByRole('button', { name: 'Close', exact: true }).click();
+		await expect.element(page.getByText('Managed by Catalog Sync')).not.toBeVisible();
+		expect(triggered).not.toHaveBeenCalled();
+	});
+
 	it('marks a catalog-synced vMCP', async () => {
 		await renderCard({
 			groups: [Group.ADMIN],

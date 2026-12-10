@@ -217,7 +217,9 @@ resolved or no longer validates, that component keeps its last working snapshot
 and the rest of the vMCP definition still applies. This applies only when the
 component's `id` and `mcpServerCatalogEntryKey` are unchanged; a new component
 or a changed reference that fails blocks the whole update. Otherwise, a failed update
-keeps the whole vMCP as last synced. If a referenced catalog entry is deleted,
+keeps the whole vMCP as last synced. The vMCP still shows **Update Available**,
+but it can't be updated from the UI; its update dialog shows admins why the
+last sync kept each component on its last working snapshot. If a referenced catalog entry is deleted,
 the vMCP stops serving and retains its configuration for repair.
 
 Every component must have a nonblank `id`. If a profile uses `allowedComponents`, use that ID as the map key. Keep component IDs stable across updates so saved configuration stays associated with the same component. When adopting an [orphaned vMCP](#migrating-git-synced-composites-to-vmcps), use its existing component IDs.
