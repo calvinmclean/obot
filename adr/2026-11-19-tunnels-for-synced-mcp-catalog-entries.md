@@ -1,6 +1,6 @@
 # 2026-11-19: Tunnel assignments for synced MCP catalog entries
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-11-19
 - **Supersedes:** None
 - **Superseded by:** None
@@ -98,15 +98,24 @@ Manually managed vMCPs adopt the change on explicit snapshot upgrade.
 
 A successful Terraform apply confirms that Obot saved the assignment change and requested reconciliation.
 The existing snapshot stays in use until reconciliation succeeds.
+If the assignment is invalid for the vMCP, for example the tunnel no longer allows the URL, the previous snapshot is kept and the problem is reported through the catalog sync error, the `tunnelAssignmentError` status, or a 400 on a manual upgrade.
+A failed check is retried and is not reported as an invalid assignment.
+Tool previews use the same projected route as the snapshot would.
 Once a cleared assignment is reflected in a snapshot, a tunnel-required component becomes unavailable.
 A component that permits direct routing can connect subject to Obot’s outbound network policy.
 
 Assignment and snapshot writes detect version conflicts and revalidate against current state before retrying.
 Status distinguishes the saved tunnel assignment, the route adopted by each affected component, and tunnel connectivity.
 
-Upstream OAuth pending flows and grants are bound to the deployed route revision, including direct routes.
-Moving between direct access and a tunnel or between tunnels requires fresh upstream authorization.
-Callbacks and in-flight exchanges for a superseded route cannot publish grants usable by the new route.
+When a server's deployed tunnel changes, whether direct to tunnel, tunnel to direct, or tunnel to tunnel, Obot deletes the server's stored OAuth grants.
+This covers users' own grants and their connections' grants through a multi-user server.
+When a shared vMCP's component changes route, including when it stops or starts being remote, Obot also deletes the vMCP's preconfigured grant for that component, whether the component is served by one shared server or by a server per user.
+Grants are cleared when the controller reconciles the route change (the server's, or the vMCP's for its preconfigured grants), so there is a short window between the change and the clear.
+Users and administrators then authorize again.
+A URL change already requires new authorization because grants are stored per URL.
+A preconfigured authorization started before the change is refused at its callback, because its definition hash covers the component's remote config.
+Accepted limitation: a user authorization started on the old route whose callback completes after the clear is stored and used on the new route.
+This needs an administrator to change the route while a user is mid-authorization.
 
 ## Rationale
 
@@ -119,9 +128,11 @@ Storing the tunnel assignment on the catalog entry ties its lifetime to that ent
 The stable lookup lets Terraform address a renamed entry through the same API identity while catalog sync preserves the administrator-approved fields.
 The tunnel allowlist controls where the tunnel can send requests, while the approved URL records which destination the operator intended for this entry.
 
+Binding every grant to a route revision was rejected as permanent complexity on every OAuth save for a window that only an administrator's route change opens.
+
 ## Consequences
 
-Obot blocks tunnel deletion or allowlist narrowing while a saved tunnel assignment or serving snapshot still depends on the affected route, including snapshots whose source entry has been removed.
+Obot blocks tunnel deletion or allowlist narrowing while any of these still uses the affected route: a catalog entry's manifest, an entry's current saved tunnel assignment, a vMCP's component snapshot (including one whose source entry has been removed), a snapshot a connection retains, or a remote MCP server.
 These checks also apply when assignments, snapshots, and tunnel policies change concurrently.
 Operators may need to clear the tunnel assignment, update or retire affected snapshots, and then remove the tunnel in a separate Terraform apply.
 

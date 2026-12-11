@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/obot-platform/nah/pkg/router"
+	"github.com/obot-platform/nah/pkg/untriggered"
 	"github.com/obot-platform/obot/apiclient/types"
 	gateway "github.com/obot-platform/obot/pkg/gateway/client"
 	"github.com/obot-platform/obot/pkg/mcp"
@@ -21,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/util/retry"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -566,4 +568,70 @@ func clearOAuthStatusIfSet(req router.Request, server *v1.MCPServer) error {
 		return req.Client.Status().Update(req.Ctx, server)
 	}
 	return nil
+}
+
+// ClearOAuthGrantsOnRouteChange deletes a remote server's stored OAuth grants when its tunnel changes, since they were
+// obtained through the previous route. URL changes need nothing here: tokens are stored per URL. A vMCP's preconfigured
+// grant for the component is cleared by the vMCP controller (ClearPreconfiguredOAuthOnRouteChange).
+func (h *Handler) ClearOAuthGrantsOnRouteChange(req router.Request, _ router.Response) error {
+	server := req.Object.(*v1.MCPServer)
+	if server.Spec.Manifest.Runtime != types.RuntimeRemote || server.Spec.Manifest.RemoteConfig == nil {
+		return nil
+	}
+
+	route := cmp.Or(server.Spec.Manifest.RemoteConfig.TunnelName, "direct")
+	recorded, ok := server.Annotations[v1.MCPServerOAuthRouteAnnotation]
+	if recorded == route {
+		return nil
+	}
+
+	// A server without the annotation predates it or is new, so its grants are taken to match its current route.
+	if ok {
+		mcpIDs := []string{server.Name}
+
+		// Read from storage: a connection created moments ago can be missing from the cache, and once the new route is
+		// recorded this handler stops looking, so a grant it missed would stay usable on the new tunnel.
+		var instances v1.MCPServerInstanceList
+		if err := req.List(untriggered.UncachedList(&instances), &kclient.ListOptions{
+			FieldSelector: fields.OneTermEqualSelector("spec.mcpServerName", server.Name),
+			Namespace:     server.Namespace,
+		}); err != nil {
+			return fmt.Errorf("failed to list MCP server instances: %w", err)
+		}
+		for _, instance := range instances.Items {
+			mcpIDs = append(mcpIDs, instance.Name)
+		}
+
+		for _, mcpID := range mcpIDs {
+			if err := h.gatewayClient.DeleteMCPOAuthTokenForAllUsers(req.Ctx, mcpID); err != nil {
+				return fmt.Errorf("failed to delete OAuth grants for %q: %w", mcpID, err)
+			}
+		}
+	}
+
+	// Recorded only after the deletes succeed, so a failed delete is retried on the next reconcile. Another write to the
+	// server in between, such as a status update, makes this write conflict. Retrying the whole handler would delete
+	// again, including grants authorized through the new route since, so the route is recorded on a fresh read instead,
+	// as long as that read still has the route the grants were cleared for. If it has another, the reconcile for that
+	// change clears again.
+	key := kclient.ObjectKeyFromObject(server)
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if server.Annotations == nil {
+			server.Annotations = map[string]string{}
+		}
+		server.Annotations[v1.MCPServerOAuthRouteAnnotation] = route
+		err := req.Client.Update(req.Ctx, server)
+		if !apierrors.IsConflict(err) {
+			return err
+		}
+		var latest v1.MCPServer
+		if err := req.Client.Get(req.Ctx, key, untriggered.UncachedGet(&latest)); err != nil {
+			return err
+		}
+		if latest.Spec.Manifest.RemoteConfig == nil || cmp.Or(latest.Spec.Manifest.RemoteConfig.TunnelName, "direct") != route {
+			return nil
+		}
+		server = &latest
+		return err
+	})
 }

@@ -1,9 +1,13 @@
 package mcpcatalog
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/obot-platform/nah/pkg/router"
 	"github.com/obot-platform/obot/apiclient/types"
@@ -12,6 +16,42 @@ import (
 	"github.com/stretchr/testify/require"
 	kclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+const (
+	tunnelVMCPYAML = `type: vmcp
+entryKey: bundle
+displayName: Bundle
+components:
+  - name: Inventory
+    id: inventory
+    mcpServerCatalogEntryKey: %s
+`
+)
+
+// tunnelGetFailureClient fails reads of tunnels, as storage does when it is unavailable.
+type tunnelGetFailureClient struct {
+	kclient.WithWatch
+	fail bool
+}
+
+type tunnelVMCPFixture struct {
+	dir     string
+	catalog *v1.MCPCatalog
+	client  *tunnelGetFailureClient
+	handler *Handler
+}
+
+// deleteDuringMoveClient clears the old object's assignment the first time the replacement is written, the way a writer
+// that does not take the tunnel assignment lock, such as detaching the entry, could. It also records whether the
+// assignment API's delete could have taken that lock at that moment, which it must not while the move is in progress.
+type deleteDuringMoveClient struct {
+	kclient.WithWatch
+	t        *testing.T
+	lock     func(context.Context, func() error) error
+	from, to kclient.ObjectKey
+	done     bool
+	lockErr  error
+}
 
 func writeRemoteEntry(t *testing.T, dir, key, displayName string) {
 	t.Helper()
@@ -489,7 +529,8 @@ func TestClearSupersededTunnelAssignmentsIgnoresEntriesThatAreNotApplied(t *test
 
 // TestMoveTunnelAssignmentsRespectsCurrentState checks that a move planned by sync is written against current storage:
 // it does not bring back an assignment an administrator cleared after the move was planned, does not replace one the
-// administrator already saved on the replacement, and waits while the replacement does not exist yet.
+// administrator already saved on the replacement, and waits while the replacement does not exist yet. A delete that
+// lands while the move is copying the assignment takes the copy back off the replacement.
 func TestMoveTunnelAssignmentsRespectsCurrentState(t *testing.T) {
 	const source = "https://example.com/catalog"
 	catalog := testCatalog()
@@ -530,6 +571,9 @@ func TestMoveTunnelAssignmentsRespectsCurrentState(t *testing.T) {
 		wantOld     *v1.CatalogEntryTunnelAssignment
 		wantNew     *v1.CatalogEntryTunnelAssignment
 		wantCleared bool
+		// deleteDuring clears the old object's assignment just before the move writes the replacement, and checks
+		// that the assignment API's delete is locked out meanwhile.
+		deleteDuring bool
 	}{
 		{
 			name:        "cleared after planning",
@@ -547,6 +591,12 @@ func TestMoveTunnelAssignmentsRespectsCurrentState(t *testing.T) {
 			old:     &assignment,
 			wantOld: &assignment,
 		},
+		{
+			name:         "deleted while moving",
+			old:          &assignment,
+			replacement:  entry("new", nil),
+			deleteDuring: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			objects := []kclient.Object{catalog.DeepCopy(), officeTunnel(), entry("old", tt.old)}
@@ -554,10 +604,19 @@ func TestMoveTunnelAssignmentsRespectsCurrentState(t *testing.T) {
 				objects = append(objects, tt.replacement)
 			}
 			client := newCatalogFakeClient(objects...)
+			handler := newParseTestHandler(t)
+			var during *deleteDuringMoveClient
+			if tt.deleteDuring {
+				during = &deleteDuringMoveClient{WithWatch: client, t: t, lock: handler.gatewayClient.WithTunnelAssignmentLock, from: move.from, to: move.to}
+				client = during
+			}
 
-			cleared, err := newParseTestHandler(t).moveTunnelAssignments(t.Context(), client, catalog, []tunnelAssignmentMove{move})
+			cleared, err := handler.moveTunnelAssignments(t.Context(), client, catalog, []tunnelAssignmentMove{move})
 			require.NoError(t, err)
 			require.Equal(t, tt.wantCleared, cleared)
+			if during != nil {
+				require.ErrorIs(t, during.lockErr, context.DeadlineExceeded)
+			}
 
 			var old, replacement v1.MCPServerCatalogEntry
 			require.NoError(t, client.Get(t.Context(), move.from, &old))
@@ -584,4 +643,186 @@ func TestRenamedToSkipsAnObjectAnotherEntryTakesOver(t *testing.T) {
 
 	_, ok = renamedTo(from, renamed, desired, map[kclient.ObjectKey]sourceEntryKey{to: {"https://b.example.com", "warehouse"}})
 	require.False(t, ok)
+}
+
+func (c *tunnelGetFailureClient) Get(ctx context.Context, key kclient.ObjectKey, obj kclient.Object, opts ...kclient.GetOption) error {
+	if _, ok := obj.(*v1.MCPTunnel); ok && c.fail {
+		return errors.New("storage unavailable")
+	}
+	return c.WithWatch.Get(ctx, key, obj, opts...)
+}
+
+// newTunnelVMCPFixture syncs a remote entry and a Git-managed vMCP that uses it, then assigns the entry a tunnel that
+// allows allowedURLs. The assignment is not adopted by the vMCP until the next sync.
+func newTunnelVMCPFixture(t *testing.T, allowedURLs ...string) *tunnelVMCPFixture {
+	t.Helper()
+	dir := t.TempDir()
+	writeRemoteEntry(t, dir, "inventory", "Inventory")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "vmcp.yaml"), []byte(fmt.Sprintf(tunnelVMCPYAML, "inventory")), 0o600))
+	catalog := testCatalog()
+	catalog.Spec.SourceURLs = []string{dir}
+	f := &tunnelVMCPFixture{dir: dir, catalog: catalog, client: &tunnelGetFailureClient{WithWatch: newCatalogFakeClient(catalog)}, handler: newParseTestHandler(t)}
+
+	syncCatalog(t, f.handler, f.client, catalog)
+	require.Empty(t, catalog.Status.SyncErrors)
+	f.setAllowedURLs(t, allowedURLs...)
+	assignTunnelWithRevision(t, f.client, listEntries(t, f.client)[0], catalog.TunnelSourceRevision(dir))
+	return f
+}
+
+func (f *tunnelVMCPFixture) setAllowedURLs(t *testing.T, urls ...string) {
+	t.Helper()
+	tunnel := &v1.MCPTunnel{Name: "mt1office", Namespace: system.DefaultNamespace}
+	err := f.client.Get(t.Context(), kclient.ObjectKeyFromObject(tunnel), tunnel)
+	tunnel.Spec.Manifest = types.MCPTunnelManifest{DisplayName: "Office", AllowedURLs: urls}
+	if err != nil {
+		require.NoError(t, f.client.Create(t.Context(), tunnel))
+	} else {
+		require.NoError(t, f.client.Update(t.Context(), tunnel))
+	}
+}
+
+func (f *tunnelVMCPFixture) vmcpTunnel(t *testing.T) string {
+	t.Helper()
+	var vmcps v1.VMCPList
+	require.NoError(t, f.client.List(t.Context(), &vmcps))
+	require.Len(t, vmcps.Items, 1)
+	return vmcps.Items[0].Spec.Manifest.Components[0].CatalogEntry.Manifest.RemoteConfig.TunnelName
+}
+
+// TestCatalogSyncAdoptsAssignmentIntoVMCPSnapshot checks that the assignment reaches the vMCP snapshot only. The stored
+// entry keeps the Git manifest, so the assignment never becomes part of what Git defines.
+func TestCatalogSyncAdoptsAssignmentIntoVMCPSnapshot(t *testing.T) {
+	f := newTunnelVMCPFixture(t, "https://1.1.1.1/*")
+
+	syncCatalog(t, f.handler, f.client, f.catalog)
+
+	require.Empty(t, f.catalog.Status.SyncErrors)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+	require.Empty(t, listEntries(t, f.client)[0].Spec.Manifest.RemoteConfig.TunnelName)
+}
+
+// TestCatalogSyncKeepsSnapshotWhenAssignmentIsInvalid checks that a tunnel that no longer allows the URL leaves the vMCP
+// as it was and reports it, without making the rest of the source look incomplete.
+func TestCatalogSyncKeepsSnapshotWhenAssignmentIsInvalid(t *testing.T) {
+	f := newTunnelVMCPFixture(t, "https://1.1.1.1/*")
+	syncCatalog(t, f.handler, f.client, f.catalog)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+
+	f.setAllowedURLs(t, "https://2.2.2.2/*")
+	syncCatalog(t, f.handler, f.client, f.catalog)
+
+	require.Contains(t, f.catalog.Status.SyncErrors[f.dir], `vMCP "Bundle"`)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+}
+
+// TestCatalogSyncFailsWhenAssignmentCannotBeChecked checks that an unreadable tunnel is not taken for an invalid one:
+// the sync fails to be retried, and the vMCP is not changed in the meantime.
+func TestCatalogSyncFailsWhenAssignmentCannotBeChecked(t *testing.T) {
+	f := newTunnelVMCPFixture(t, "https://1.1.1.1/*")
+
+	f.client.fail = true
+	require.NoError(t, f.client.Get(t.Context(), kclient.ObjectKeyFromObject(f.catalog), f.catalog))
+	err := f.handler.SyncNow(t.Context(), f.client, router.Key(f.catalog.Namespace, f.catalog.Name))
+
+	require.ErrorContains(t, err, "storage unavailable")
+	require.Empty(t, f.vmcpTunnel(t))
+}
+
+// TestCatalogSyncDoesNotProjectAssignmentOntoAnotherEntryKey checks that an assignment approved for one key does not
+// reach a vMCP when Git gives the stored object another key: the incoming definition and the stored one differ.
+func TestCatalogSyncDoesNotProjectAssignmentOntoAnotherEntryKey(t *testing.T) {
+	f := newTunnelVMCPFixture(t, "https://1.1.1.1/*")
+	syncCatalog(t, f.handler, f.client, f.catalog)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+
+	writeRemoteEntry(t, f.dir, "warehouse", "Inventory")
+	require.NoError(t, os.WriteFile(filepath.Join(f.dir, "vmcp.yaml"), []byte(fmt.Sprintf(tunnelVMCPYAML, "warehouse")), 0o600))
+	syncCatalog(t, f.handler, f.client, f.catalog)
+
+	require.Empty(t, f.catalog.Status.SyncErrors)
+	require.Empty(t, f.vmcpTunnel(t))
+}
+
+// TestCatalogSyncKeepsAssignmentInVMCPSnapshotAcrossRename checks the pass in which a Git rename replaces the entry.
+// The assignment is still on the old object while vMCPs are prepared, so it is found by its source URL and entry key,
+// not by the replacement's name. Otherwise the snapshot would fall back to a direct route, and with a URL changed in the
+// same commit it would adopt that URL without the approval the assignment requires.
+func TestCatalogSyncKeepsAssignmentInVMCPSnapshotAcrossRename(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		url       string
+		wantError bool
+	}{
+		{
+			name: "same URL",
+			url:  "https://1.1.1.1/mcp",
+		},
+		{
+			name:      "changed URL",
+			url:       "https://1.1.1.2/mcp",
+			wantError: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newTunnelVMCPFixture(t, "https://1.1.1.1/*", "https://1.1.1.2/*")
+			syncCatalog(t, f.handler, f.client, f.catalog)
+			require.Equal(t, "mt1office", f.vmcpTunnel(t))
+
+			require.NoError(t, os.WriteFile(filepath.Join(f.dir, "entry.yaml"), []byte(
+				"entryKey: inventory\nname: Warehouse\nshortDescription: x\nruntime: remote\nremoteConfig:\n  fixedURL: "+tt.url+"\n",
+			), 0o600))
+
+			// The second sync is the follow-up the move requests, which removes the old object.
+			for range 2 {
+				syncCatalog(t, f.handler, f.client, f.catalog)
+
+				if tt.wantError {
+					require.Contains(t, f.catalog.Status.SyncErrors[f.dir], `vMCP "Bundle"`)
+				} else {
+					require.Empty(t, f.catalog.Status.SyncErrors)
+				}
+				require.Equal(t, "mt1office", f.vmcpTunnel(t))
+				var vmcps v1.VMCPList
+				require.NoError(t, f.client.List(t.Context(), &vmcps))
+				require.Equal(t, "https://1.1.1.1/mcp", vmcps.Items[0].Spec.Manifest.Components[0].CatalogEntry.Manifest.RemoteConfig.FixedURL)
+			}
+			require.Len(t, listEntries(t, f.client), 1)
+		})
+	}
+}
+
+// TestCatalogSyncRemovesEntriesWhenOnlyRoutesFail checks that an invalid route does not make the source look incomplete:
+// an entry removed from Git in the same sync is deleted, while the vMCP keeps its previous snapshot.
+func TestCatalogSyncRemovesEntriesWhenOnlyRoutesFail(t *testing.T) {
+	f := newTunnelVMCPFixture(t, "https://1.1.1.1/*")
+	writeRemoteEntryFile(t, f.dir, "removed.yaml", "removed", "Removed")
+	syncCatalog(t, f.handler, f.client, f.catalog)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+	require.Len(t, listEntries(t, f.client), 2)
+
+	f.setAllowedURLs(t, "https://2.2.2.2/*")
+	require.NoError(t, os.Remove(filepath.Join(f.dir, "removed.yaml")))
+	syncCatalog(t, f.handler, f.client, f.catalog)
+
+	require.Contains(t, f.catalog.Status.SyncErrors[f.dir], `vMCP "Bundle"`)
+	entries := listEntries(t, f.client)
+	require.Len(t, entries, 1)
+	require.Equal(t, "inventory", entries[0].Spec.Manifest.EntryKey)
+	require.Equal(t, "mt1office", f.vmcpTunnel(t))
+}
+
+func (c *deleteDuringMoveClient) Update(ctx context.Context, obj kclient.Object, opts ...kclient.UpdateOption) error {
+	if !c.done && kclient.ObjectKeyFromObject(obj) == c.to {
+		c.done = true
+		probe, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		c.lockErr = c.lock(probe, func() error { return nil })
+		cancel()
+
+		var from v1.MCPServerCatalogEntry
+		require.NoError(c.t, c.Get(ctx, c.from, &from))
+		from.Spec.TunnelAssignment = nil
+		require.NoError(c.t, c.WithWatch.Update(ctx, &from))
+	}
+	return c.WithWatch.Update(ctx, obj, opts...)
 }

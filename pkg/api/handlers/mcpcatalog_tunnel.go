@@ -91,24 +91,23 @@ func (*MCPCatalogHandler) PutTunnelAssignment(req api.Context) error {
 			ExpectedURL: input.ExpectedURL,
 		}
 		sourceRevision = catalog.TunnelSourceRevision(assignment.SourceURL)
-		// The tunnel is checked and the assignment saved under the lock that tunnel updates and deletes also take, so
-		// the tunnel cannot be deleted, or narrowed past the URL, between the two.
-		return withTunnelPolicyLock(req, func() error {
-			if _, err := mcpcatalog.ManifestWithTunnel(req.Context(), req.Storage, entry.Spec.Manifest, input.TunnelName, input.ExpectedURL); tunnel.IsInvalidReference(err) {
-				return types.NewErrBadRequest("invalid tunnel assignment: %v", err)
-			} else if err != nil {
-				return fmt.Errorf("check the tunnel assignment: %w", err)
-			}
-			if current := catalog.CurrentTunnelAssignment(entry); current != nil && *current == assignment {
-				return nil
-			}
-			entry.Spec.TunnelAssignment = &assignment
-			if entry.Annotations == nil {
-				entry.Annotations = make(map[string]string)
-			}
-			entry.Annotations[v1.CatalogEntryTunnelSourceRevisionAnnotation] = sourceRevision
-			return req.Update(entry)
-		})
+		if _, err := mcpcatalog.ManifestWithTunnel(req.Context(), req.Storage, entry.Spec.Manifest, input.TunnelName, input.ExpectedURL); tunnel.IsInvalidReference(err) {
+			return types.NewErrBadRequest("invalid tunnel assignment: %v", err)
+		} else if err != nil {
+			return fmt.Errorf("check the tunnel assignment: %w", err)
+		}
+		if current := catalog.CurrentTunnelAssignment(entry); current != nil && *current == assignment {
+			return nil
+		}
+		entry.Spec.TunnelAssignment = &assignment
+		if entry.Annotations == nil {
+			entry.Annotations = make(map[string]string)
+		}
+		entry.Annotations[v1.CatalogEntryTunnelSourceRevisionAnnotation] = sourceRevision
+		// Storage admission checks the assignment again under the tunnel policy lock that tunnel updates and deletes
+		// take, so the tunnel cannot be deleted, or narrowed past the URL, between the check above and this write.
+		// Taking that lock here would deadlock admission.
+		return req.Update(entry)
 	}); err != nil {
 		return err
 	}
@@ -139,9 +138,10 @@ func (*MCPCatalogHandler) DeleteTunnelAssignment(req api.Context) error {
 		foundEntry = true
 		// After a rename, the old object holds the assignment until catalog sync moves it to the replacement, which is
 		// the entry resolved here. Clearing only the replacement would let that move bring the assignment back, so every
-		// object holding an assignment for this source and key is cleared, under the lock the move also takes.
+		// object holding an assignment for this source and key is cleared, under the lock the move also takes so the
+		// list cannot fall between the move's copy and its clear.
 		sourceURL, entryKey := req.URL.Query().Get("sourceURL"), req.PathValue("entry_key")
-		return withTunnelPolicyLock(req, func() error {
+		return withTunnelAssignmentLock(req, func() error {
 			var entries v1.MCPServerCatalogEntryList
 			if err := req.Storage.List(req.Context(), &entries, kclient.InNamespace(catalog.Namespace), kclient.MatchingFields{"spec.mcpCatalogName": catalog.Name}); err != nil {
 				return err
@@ -150,8 +150,8 @@ func (*MCPCatalogHandler) DeleteTunnelAssignment(req api.Context) error {
 				stored := &entries.Items[i]
 				assignment := stored.Spec.TunnelAssignment
 				// Clear an assignment that is not current as well: nothing reads it, but it would become current again
-				// if the source revision it was saved under ever matched again, such as after a source edit made
-				// outside the API.
+				// if the source revision it was saved under ever matched again, such as after a source edit made outside
+				// the API.
 				if assignment == nil || stored.Name != entry.Name && (assignment.SourceURL != sourceURL || assignment.EntryKey != entryKey) {
 					continue
 				}
@@ -173,4 +173,13 @@ func (*MCPCatalogHandler) DeleteTunnelAssignment(req api.Context) error {
 	}
 	req.WriteHeader(http.StatusNoContent)
 	return nil
+}
+
+// withTunnelAssignmentLock runs fn under the lock that catalog sync takes while it moves an assignment to a renamed
+// entry. Without a gateway there is no other writer to serialize with.
+func withTunnelAssignmentLock(req api.Context, fn func() error) error {
+	if req.GatewayClient == nil {
+		return fn()
+	}
+	return req.GatewayClient.WithTunnelAssignmentLock(req.Context(), fn)
 }
