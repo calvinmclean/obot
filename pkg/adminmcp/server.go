@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/obot-platform/obot/apiclient/types"
@@ -32,21 +34,76 @@ var (
 	tools = []tool{
 		{
 			definition: &mcp.Tool{
-				Name:        "list_mcp_catalog_entries",
-				Description: "List entries in the default MCP catalog.",
+				Name:        "search_mcp_catalog_entries",
+				Description: "Search entries in the default MCP catalog by name, description, or entry key.",
 				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
 			},
-			register: func(server *mcp.Server, definition *mcp.Tool) {
-				mcp.AddTool(server, definition, listCatalogEntries)
+			register: func(server *mcp.Server, definition *mcp.Tool, _ operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, searchCatalogEntries)
+			},
+		},
+		{
+			definition: &mcp.Tool{
+				Name:        "get_mcp_catalog_entry",
+				Description: "Get one default-catalog MCP entry by ID, with its manifest (secret values blanked), tools and status. If toolPreviewAvailable is false, the tool preview has not been generated yet.",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+			register: func(server *mcp.Server, definition *mcp.Tool, _ operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, getCatalogEntry)
+			},
+		},
+		{
+			definition: &mcp.Tool{
+				Name:        "search_users",
+				Description: "Search users by display name, username, or email. Returns each user's effective role, including roles from groups.",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+			register: func(server *mcp.Server, definition *mcp.Tool, _ operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, searchUsers)
+			},
+		},
+		{
+			definition: &mcp.Tool{
+				Name:        "search_groups",
+				Description: "Search the configured auth provider's groups by name. Returns at most 500; truncated is true when more matched.",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+			register: func(server *mcp.Server, definition *mcp.Tool, providers operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, searchGroups(providers))
+			},
+		},
+		{
+			definition: &mcp.Tool{
+				Name:        "search_vmcps",
+				Description: "Search vMCPs by display name or description. Shows whether each is managed from Git and which components and profiles it has.",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+			register: func(server *mcp.Server, definition *mcp.Tool, _ operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, searchVMCPs)
+			},
+		},
+		{
+			definition: &mcp.Tool{
+				Name:        "get_vmcp",
+				Description: "Get one vMCP by ID with its components, configuration policies (values are never shown) and profiles.",
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+			},
+			register: func(server *mcp.Server, definition *mcp.Tool, _ operations.AuthProviderLocator) {
+				mcp.AddTool(server, definition, getVMCP)
 			},
 		},
 	}
 )
 
+type searchInput struct {
+	Query string `json:"query,omitempty" jsonschema:"case-insensitive text to match; empty returns everything"`
+}
+
 type tool struct {
 	definition *mcp.Tool
 	// register adds the tool with its typed handler, which differs per tool and so cannot be stored as a plain field.
-	register func(*mcp.Server, *mcp.Tool)
+	// providers locates the configured auth provider for tools that need it.
+	register func(*mcp.Server, *mcp.Tool, operations.AuthProviderLocator)
 }
 
 type entry struct {
@@ -55,6 +112,8 @@ type entry struct {
 	Name        string        `json:"name"`
 	Description string        `json:"description,omitempty"`
 	Runtime     types.Runtime `json:"runtime"`
+	SourceURL   string        `json:"sourceURL,omitempty"`
+	EntryKey    string        `json:"entryKey,omitempty"`
 }
 
 type catalogEntries struct {
@@ -66,6 +125,98 @@ type requestAccessKey struct{}
 type requestAccess struct {
 	caller  kuser.Info
 	storage kclient.Reader
+	users   operations.UserDirectory
+	groups  operations.GroupDirectory
+}
+
+type getInput struct {
+	ID string `json:"id" jsonschema:"catalog entry ID from search_mcp_catalog_entries"`
+}
+
+type toolSummary struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+}
+
+type catalogEntryDetails struct {
+	entry
+	Manifest                  types.MCPServerCatalogEntryManifest `json:"manifest"`
+	UnsupportedTools          []string                            `json:"unsupportedTools,omitempty"`
+	OAuthCredentialConfigured bool                                `json:"oauthCredentialConfigured"`
+	ToolPreviewAvailable      bool                                `json:"toolPreviewAvailable"`
+	Tools                     []toolSummary                       `json:"tools"`
+}
+
+type userItem struct {
+	ID            string     `json:"id"`
+	SubjectType   string     `json:"subjectType"`
+	Disabled      bool       `json:"disabled"`
+	DisplayName   string     `json:"displayName,omitempty"`
+	Username      string     `json:"username,omitempty"`
+	Email         string     `json:"email,omitempty"`
+	EffectiveRole types.Role `json:"effectiveRole"`
+}
+
+type userList struct {
+	Items []userItem `json:"items"`
+}
+
+type groupItem struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	SubjectType string `json:"subjectType"`
+}
+
+type groupList struct {
+	Items     []groupItem `json:"items"`
+	Truncated bool        `json:"truncated"`
+}
+
+type vmcpItem struct {
+	ID             string   `json:"id"`
+	DisplayName    string   `json:"displayName"`
+	Description    string   `json:"description,omitempty"`
+	GitManaged     bool     `json:"gitManaged"`
+	SourceURL      string   `json:"sourceURL,omitempty"`
+	Personal       bool     `json:"personal"`
+	ComponentNames []string `json:"componentNames"`
+	ProfileNames   []string `json:"profileNames"`
+}
+
+type vmcpList struct {
+	Items []vmcpItem `json:"items"`
+}
+
+// policyItem deliberately has no value field: fixed values live in credentials and must never be shown.
+type policyItem struct {
+	Key                    string                            `json:"key"`
+	Policy                 types.VMCPConfigurationPolicyType `json:"policy,omitempty"`
+	SecretBinding          *types.MCPSecretBinding           `json:"secretBinding,omitempty"`
+	ValueSuppliedOutOfBand bool                              `json:"valueSuppliedOutOfBand"`
+}
+
+// vmcpComponent omits the stored catalog-entry snapshot, which can hold config values.
+type vmcpComponent struct {
+	ID                      string               `json:"id,omitempty"`
+	Name                    string               `json:"name"`
+	MCPCatalogID            string               `json:"mcpCatalogID"`
+	MCPServerCatalogEntryID string               `json:"mcpServerCatalogEntryID"`
+	CatalogReference        string               `json:"catalogReference,omitempty"`
+	Configuration           []policyItem         `json:"configuration"`
+	ForceSingleUser         bool                 `json:"forceSingleUser,omitempty"`
+	ToolPrefix              string               `json:"toolPrefix,omitempty"`
+	ToolOverrides           []types.ToolOverride `json:"toolOverrides,omitempty"`
+}
+
+type vmcpDetails struct {
+	ID          string              `json:"id"`
+	DisplayName string              `json:"displayName"`
+	Description string              `json:"description,omitempty"`
+	ToolSearch  bool                `json:"toolSearch"`
+	SourceURL   string              `json:"sourceURL,omitempty"`
+	Personal    bool                `json:"personal"`
+	Components  []vmcpComponent     `json:"components"`
+	Profiles    []types.VMCPProfile `json:"profiles"`
 }
 
 // EnsureCatalogEntry creates the Obot-owned entry, or updates its stored manifest to match this release. The default
@@ -141,10 +292,10 @@ func ToolPreview() []types.MCPServerTool {
 	return preview
 }
 
-func NewHandler() http.Handler {
+func NewHandler(providers operations.AuthProviderLocator) http.Handler {
 	server := mcp.NewServer(&mcp.Implementation{Name: displayName, Version: version.Get().String()}, nil)
 	for _, tool := range tools {
-		tool.register(server, tool.definition)
+		tool.register(server, tool.definition, providers)
 	}
 	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
 		Stateless:    true,
@@ -155,36 +306,210 @@ func NewHandler() http.Handler {
 }
 
 // WithRequestAccess carries the authenticated loopback caller to the tool's authorization check.
-func WithRequestAccess(r *http.Request, caller kuser.Info, storage kclient.Reader) *http.Request {
+func WithRequestAccess(r *http.Request, caller kuser.Info, storage kclient.Reader, users operations.UserDirectory, groups operations.GroupDirectory) *http.Request {
 	return r.WithContext(context.WithValue(r.Context(), requestAccessKey{}, requestAccess{
 		caller:  caller,
 		storage: storage,
+		users:   users,
+		groups:  groups,
 	}))
 }
 
-func listCatalogEntries(ctx context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, catalogEntries, error) {
+func callerAccess(ctx context.Context) requestAccess {
 	access, _ := ctx.Value(requestAccessKey{}).(requestAccess)
+	return access
+}
+
+// toolError exposes the message of a 403 or 404 and hides anything else behind fallback.
+func toolError(err error, fallback string) error {
+	if status, ok := errors.AsType[*types.ErrHTTP](err); ok && (status.Code == http.StatusForbidden || status.Code == http.StatusNotFound) {
+		return errors.New(status.Message)
+	}
+	slog.Error(fallback, "error", err)
+	return errors.New(fallback)
+}
+
+func matches(query string, fields ...string) bool {
+	query = strings.ToLower(query)
+	return slices.ContainsFunc(fields, func(f string) bool { return strings.Contains(strings.ToLower(f), query) })
+}
+
+func searchCatalogEntries(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, catalogEntries, error) {
+	access := callerAccess(ctx)
 	entries, err := operations.ListDefaultCatalogEntriesForAdmin(ctx, access.storage, access.caller)
 	if err != nil {
-		if status, ok := errors.AsType[*types.ErrHTTP](err); ok && status.Code == http.StatusForbidden {
-			return nil, catalogEntries{}, errors.New(status.Message)
-		}
-		slog.Error("failed to list MCP catalog entries", "error", err)
-		return nil, catalogEntries{}, errors.New("failed to list MCP catalog entries")
+		return nil, catalogEntries{}, toolError(err, "failed to list MCP catalog entries")
 	}
 
 	result := catalogEntries{Items: make([]entry, 0, len(entries))}
 	for _, item := range entries {
-		if !item.DeletionTimestamp.IsZero() {
+		m := item.Spec.Manifest
+		if !item.DeletionTimestamp.IsZero() || !matches(in.Query, m.Name, m.ShortDescription, m.EntryKey) {
 			continue
 		}
 		result.Items = append(result.Items, entry{
 			ID:          item.Name,
 			CatalogID:   item.Spec.MCPCatalogName,
-			Name:        item.Spec.Manifest.Name,
-			Description: item.Spec.Manifest.ShortDescription,
-			Runtime:     item.Spec.Manifest.Runtime,
+			Name:        m.Name,
+			Description: m.ShortDescription,
+			Runtime:     m.Runtime,
+			SourceURL:   item.Spec.SourceURL,
+			EntryKey:    m.EntryKey,
 		})
 	}
 	return nil, result, nil
+}
+
+func getCatalogEntry(ctx context.Context, _ *mcp.CallToolRequest, in getInput) (*mcp.CallToolResult, catalogEntryDetails, error) {
+	access := callerAccess(ctx)
+	item, err := operations.GetDefaultCatalogEntryForAdmin(ctx, access.storage, access.caller, in.ID)
+	if err != nil {
+		return nil, catalogEntryDetails{}, toolError(err, "failed to get MCP catalog entry")
+	}
+
+	// Match the REST single-entry view: show deploy inputs referenced only as ${VAR}, and drop the schema snapshot.
+	// Clone first so the added items do not alias the stored object.
+	m := item.Spec.Manifest
+	m.Config = slices.Clone(m.Config)
+	operations.AddExtractedEnvVarsToCatalogEntryManifest(&m)
+	m.OpenAPIConfig = operations.WithoutOpenAPISchema(m.OpenAPIConfig)
+	details := catalogEntryDetails{
+		ID:                        item.Name,
+		CatalogID:                 item.Spec.MCPCatalogName,
+		Name:                      m.Name,
+		Description:               m.ShortDescription,
+		Runtime:                   m.Runtime,
+		SourceURL:                 item.Spec.SourceURL,
+		EntryKey:                  m.EntryKey,
+		UnsupportedTools:          item.Spec.UnsupportedTools,
+		OAuthCredentialConfigured: item.Status.OAuthCredentialConfigured,
+		ToolPreviewAvailable:      m.ToolPreview != nil,
+		Tools:                     []toolSummary{},
+	}
+	for _, t := range m.ToolPreview {
+		details.Tools = append(details.Tools, toolSummary{Name: t.Name, Description: t.Description})
+	}
+	// Clone before masking so the stored object is untouched.
+	m.ToolPreview = nil
+	for i := range m.Config {
+		if m.Config[i].Sensitive {
+			m.Config[i].Value = ""
+		}
+	}
+	details.Manifest = m
+	return nil, details, nil
+}
+
+func searchUsers(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, userList, error) {
+	access := callerAccess(ctx)
+	if access.users == nil {
+		return nil, userList{}, errors.New("failed to search users")
+	}
+	users, err := operations.SearchUsersForAdmin(ctx, access.users, access.caller, in.Query)
+	if err != nil {
+		return nil, userList{}, toolError(err, "failed to search users")
+	}
+	result := userList{Items: make([]userItem, 0, len(users))}
+	for _, u := range users {
+		result.Items = append(result.Items, userItem{ID: u.ID, SubjectType: string(types.SubjectTypeUser), Disabled: u.Status == types.UserStatusDisabled, DisplayName: u.DisplayName, Username: u.Username, Email: u.Email, EffectiveRole: u.EffectiveRole})
+	}
+	return nil, result, nil
+}
+
+// searchGroups reads the provider locator from the handler, since the caller's auth provider may not survive the vMCP hop.
+func searchGroups(providers operations.AuthProviderLocator) mcp.ToolHandlerFor[searchInput, groupList] {
+	return func(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, groupList, error) {
+		access := callerAccess(ctx)
+		if access.groups == nil || providers == nil {
+			return nil, groupList{}, errors.New("failed to search groups")
+		}
+		groups, truncated, err := operations.SearchGroupsForAdmin(ctx, access.groups, providers, access.caller, in.Query)
+		if err != nil {
+			return nil, groupList{}, toolError(err, "failed to search groups")
+		}
+		result := groupList{Items: make([]groupItem, 0, len(groups)), Truncated: truncated}
+		for _, g := range groups {
+			result.Items = append(result.Items, groupItem{ID: g.ID, Name: g.Name, SubjectType: string(types.SubjectTypeGroup)})
+		}
+		return nil, result, nil
+	}
+}
+
+func searchVMCPs(ctx context.Context, _ *mcp.CallToolRequest, in searchInput) (*mcp.CallToolResult, vmcpList, error) {
+	access := callerAccess(ctx)
+	vmcps, err := operations.ListVMCPsForAdmin(ctx, access.storage, access.caller)
+	if err != nil {
+		return nil, vmcpList{}, toolError(err, "failed to list vMCPs")
+	}
+	result := vmcpList{Items: make([]vmcpItem, 0, len(vmcps))}
+	for _, v := range vmcps {
+		m := v.Spec.Manifest
+		if !matches(in.Query, m.DisplayName, m.Description) {
+			continue
+		}
+		item := vmcpItem{
+			ID:             v.Name,
+			DisplayName:    m.DisplayName,
+			Description:    m.Description,
+			GitManaged:     v.Spec.SourceURL != "",
+			SourceURL:      v.Spec.SourceURL,
+			Personal:       v.Spec.UserID != "",
+			ComponentNames: []string{},
+			ProfileNames:   []string{},
+		}
+		for _, c := range m.Components {
+			item.ComponentNames = append(item.ComponentNames, c.Name)
+		}
+		for _, p := range m.Profiles {
+			item.ProfileNames = append(item.ProfileNames, p.Name)
+		}
+		result.Items = append(result.Items, item)
+	}
+	return nil, result, nil
+}
+
+func getVMCP(ctx context.Context, _ *mcp.CallToolRequest, in getInput) (*mcp.CallToolResult, vmcpDetails, error) {
+	access := callerAccess(ctx)
+	v, err := operations.GetVMCPForAdmin(ctx, access.storage, access.caller, in.ID)
+	if err != nil {
+		return nil, vmcpDetails{}, toolError(err, "failed to get vMCP")
+	}
+	m := v.Spec.Manifest
+	details := vmcpDetails{
+		ID:          v.Name,
+		DisplayName: m.DisplayName,
+		Description: m.Description,
+		ToolSearch:  m.ToolSearch,
+		SourceURL:   v.Spec.SourceURL,
+		Personal:    v.Spec.UserID != "",
+		Components:  make([]vmcpComponent, 0, len(m.Components)),
+		Profiles:    m.Profiles,
+	}
+	if details.Profiles == nil {
+		details.Profiles = []types.VMCPProfile{}
+	}
+	for _, c := range m.Components {
+		out := vmcpComponent{
+			ID:                      c.ID,
+			Name:                    c.Name,
+			MCPCatalogID:            c.MCPCatalogID,
+			MCPServerCatalogEntryID: c.MCPServerCatalogEntryID,
+			CatalogReference:        v.Spec.ComponentCatalogReferences[c.ID],
+			Configuration:           make([]policyItem, 0, len(c.Configuration)),
+			ForceSingleUser:         c.ForceSingleUser,
+			ToolPrefix:              c.ToolPrefix,
+			ToolOverrides:           c.ToolOverrides,
+		}
+		for _, p := range c.Configuration {
+			out.Configuration = append(out.Configuration, policyItem{
+				Key:           p.Key,
+				Policy:        p.Policy,
+				SecretBinding: p.SecretBinding,
+				// A secret-bound fixed policy copies into Git as is; only a plain fixed one needs its value supplied separately.
+				ValueSuppliedOutOfBand: p.Policy == types.VMCPConfigurationPolicyFixed && p.SecretBinding == nil,
+			})
+		}
+		details.Components = append(details.Components, out)
+	}
+	return nil, details, nil
 }
