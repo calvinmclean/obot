@@ -955,6 +955,36 @@ func TestTunnelRoutesThroughPeerReplicaAndDisconnectsRemotely(t *testing.T) {
 	}
 }
 
+func TestBridgeNamesDisconnectedTunnelByDisplayName(t *testing.T) {
+	const tunnelName = "mt1office"
+	configuredTunnel := testConfiguredTunnel(tunnelName)
+	configuredTunnel.Spec.Manifest.DisplayName = "Office"
+	reader := &staticTunnelTestReader{
+		tunnels: map[string]v1.MCPTunnel{tunnelName: configuredTunnel},
+	}
+
+	manager, server := newManagerTestServer(t.Context(), t, reader)
+	defer manager.Close()
+	defer server.Close()
+
+	bridgeURL, err := manager.BridgeURL(tunnelName, "http://example.test/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := newBridgeClient(manager).Get(bridgeURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusServiceUnavailable)
+	}
+	if want := `tunnel "Office" is not connected`; strings.TrimSpace(string(body)) != want {
+		t.Fatalf("body = %q, want %q", body, want)
+	}
+}
+
 func TestBridgeEnforcesCurrentAllowedURLs(t *testing.T) {
 	const tunnelName = "mt1office"
 	configuredTunnel := testConfiguredTunnel(tunnelName)

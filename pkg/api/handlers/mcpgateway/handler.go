@@ -225,6 +225,7 @@ func NewHandler(ctx context.Context, mcpSessionManager *mcp.SessionManager, glob
 		OAuth:                 componentAuth,
 		AuthorizationURLs:     compositeAuthorizationURLs(authorizationURLs),
 		AuthorizationResponse: compositeAuthorizationResponse(mcpSessionManager),
+		UnavailableResponse:   compositeUnavailableResponse,
 		ClientInfo: &gomcp.Implementation{
 			Name:    "Obot MCP Gateway",
 			Version: version.Get().String(),

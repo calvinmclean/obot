@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -793,7 +794,8 @@ func (m *Manager) ServeBridge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !m.remoteDialer.HasSession(key) {
-		http.Error(w, fmt.Sprintf("tunnel %q is not connected", target.TunnelName), http.StatusServiceUnavailable)
+		// vMCP clients see this message, so name the tunnel the way admins do.
+		http.Error(w, fmt.Sprintf("tunnel %q is not connected", cmp.Or(configuredTunnel.Spec.Manifest.DisplayName, target.TunnelName)), http.StatusServiceUnavailable)
 		return
 	}
 
