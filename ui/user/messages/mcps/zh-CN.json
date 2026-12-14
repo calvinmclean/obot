@@ -1038,6 +1038,8 @@
 	"mcps_tester_send": "发送",
 	"mcps_tester_server_result_alt": "MCP 服务器结果",
 	"mcps_tester_server_unavailable": "服务器不可用",
+	"mcps_tester_tunnel_disconnected": "隧道已断开",
+	"mcps_tester_tunnel_disconnected_description": "由于隧道“{tunnel}”未连接，无法访问“{component}”。请启动或重新连接隧道代理，然后重试。",
 	"mcps_tester_server_unhealthy": "服务器当前状态异常。",
 	"mcps_tester_setup_required": "需要设置服务器",
 	"mcps_tester_setup_required_description": "使用测试器前，请完成服务器配置。",

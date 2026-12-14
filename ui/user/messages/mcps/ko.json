@@ -1038,6 +1038,8 @@
 	"mcps_tester_send": "보내기",
 	"mcps_tester_server_result_alt": "MCP 서버 결과",
 	"mcps_tester_server_unavailable": "서버를 사용할 수 없음",
+	"mcps_tester_tunnel_disconnected": "터널 연결 끊김",
+	"mcps_tester_tunnel_disconnected_description": "터널 \"{tunnel}\"이(가) 연결되지 않아 \"{component}\"에 연결할 수 없습니다. 터널 에이전트를 시작하거나 다시 연결한 후 다시 시도하세요.",
 	"mcps_tester_server_unhealthy": "서버가 현재 정상 상태가 아닙니다.",
 	"mcps_tester_setup_required": "서버 설정 필요",
 	"mcps_tester_setup_required_description": "테스터를 사용하기 전에 서버 구성을 완료하세요.",

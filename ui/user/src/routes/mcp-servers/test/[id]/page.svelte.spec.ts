@@ -1107,6 +1107,43 @@ describe('MCP Tester page', () => {
 			.toBeVisible();
 	});
 
+	it('explains a disconnected tunnel instead of a generic unavailable error', async () => {
+		worker.use(
+			http.post(
+				`/mcp-connect/${fixtures.serverSingle.id}`,
+				() =>
+					new HttpResponse(
+						'component "Google Drive" unavailable: 503 Service Unavailable: tunnel "office" is not connected\n',
+						{ status: 503, headers: { 'Content-Type': 'text/plain' } }
+					)
+			),
+			http.get(
+				`/mcp-connect/${fixtures.serverSingle.id}`,
+				() => new HttpResponse(null, { status: 405 })
+			)
+		);
+		(appPage.url as URL).searchParams.delete('tab');
+		const data = await preparePageData<PageData>({
+			server: {
+				...fixtures.serverSingle,
+				configured: true,
+				deploymentStatus: 'Available',
+				canConnect: true
+			},
+			backTarget: `/mcp-servers/s/${fixtures.serverSingle.id}`
+		});
+		render(TesterPage, { data });
+
+		await expect.element(page.getByRole('heading', { name: 'Tunnel disconnected' })).toBeVisible();
+		await expect
+			.element(
+				page.getByText(/"Google Drive" can.t be reached because tunnel "office" is not connected/)
+			)
+			.toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'View full error' })).toBeVisible();
+		await expect.element(page.getByRole('button', { name: 'Retry' })).toBeVisible();
+	});
+
 	it('keeps the MCP Log tab usable when the session fails to connect', async () => {
 		mockMCPInitializationFailure();
 		(appPage.url as URL).searchParams.set('tab', 'logs');

@@ -69,6 +69,12 @@
 	let chat = $state<MCPTesterChat>();
 	let confirmNewChat = $state(false);
 	let activeSection = $derived(normalizeTesterSection(page.url.searchParams.get('tab')));
+	// Obot's vMCP response when a component's tunnel agent is down: [, component, tunnel].
+	let disconnectedTunnel = $derived(
+		session?.error?.match(
+			/component "([^"]+)" unavailable: 503 [^:]*: tunnel "([^"]+)" is not connected/
+		)
+	);
 	let statusLabel = $derived(
 		session
 			? testerStatusLabel(session.status)
@@ -326,24 +332,29 @@
 			</section>
 		{:else if session.status === 'unhealthy' || session.status === 'error'}
 			<TesterError
-				title={m.mcps_tester_server_unavailable()}
-				message={session.error || m.mcps_tester_server_unhealthy()}
-				details={session.errorDetails}
+				title={disconnectedTunnel
+					? m.mcps_tester_tunnel_disconnected()
+					: m.mcps_tester_server_unavailable()}
+				message={disconnectedTunnel
+					? m.mcps_tester_tunnel_disconnected_description({
+							component: disconnectedTunnel[1],
+							tunnel: disconnectedTunnel[2]
+						})
+					: session.error || m.mcps_tester_server_unhealthy()}
+				details={session.errorDetails ?? session.error}
 			>
 				{#snippet actions()}
-					<div class="mt-4 flex flex-wrap gap-2">
-						<button
-							type="button"
-							class="btn btn-primary btn-sm"
-							onclick={() => session?.initialize(true)}
-						>
-							<RotateCw class="size-4" aria-hidden="true" />
-							{m.mcps_retry()}
-						</button>
-						{#if unhealthySecondaryAction}
-							{@render unhealthySecondaryAction()}
-						{/if}
-					</div>
+					<button
+						type="button"
+						class="btn btn-primary btn-sm"
+						onclick={() => session?.initialize(true)}
+					>
+						<RotateCw class="size-4" aria-hidden="true" />
+						{m.mcps_retry()}
+					</button>
+					{#if unhealthySecondaryAction}
+						{@render unhealthySecondaryAction()}
+					{/if}
 				{/snippet}
 			</TesterError>
 		{:else if session.status === 'ready'}

@@ -1038,6 +1038,8 @@
 	"mcps_tester_send": "Send",
 	"mcps_tester_server_result_alt": "MCP server result",
 	"mcps_tester_server_unavailable": "Server unavailable",
+	"mcps_tester_tunnel_disconnected": "Tunnel disconnected",
+	"mcps_tester_tunnel_disconnected_description": "\"{component}\" can't be reached because tunnel \"{tunnel}\" is not connected. Start or reconnect the tunnel agent, then retry.",
 	"mcps_tester_server_unhealthy": "The server is not currently healthy.",
 	"mcps_tester_setup_required": "Server setup required",
 	"mcps_tester_setup_required_description": "Complete the server configuration before using the tester.",

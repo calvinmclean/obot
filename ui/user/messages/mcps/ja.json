@@ -1038,6 +1038,8 @@
 	"mcps_tester_send": "送信",
 	"mcps_tester_server_result_alt": "MCP サーバーの結果",
 	"mcps_tester_server_unavailable": "サーバーを利用できません",
+	"mcps_tester_tunnel_disconnected": "トンネルが切断されています",
+	"mcps_tester_tunnel_disconnected_description": "トンネル「{tunnel}」が接続されていないため、「{component}」に到達できません。トンネルエージェントを起動または再接続してから、再試行してください。",
 	"mcps_tester_server_unhealthy": "サーバーは現在正常ではありません。",
 	"mcps_tester_setup_required": "サーバーのセットアップが必要です",
 	"mcps_tester_setup_required_description": "テスターを使用する前に、サーバーの設定を完了してください。",
